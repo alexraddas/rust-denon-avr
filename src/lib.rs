@@ -219,6 +219,16 @@ fn xml_value(xml: &str, tag: &str) -> Option<String> {
     None
 }
 
+/// The web status volume (dB, 0 dB = 80) on the receiver's scale. At its very
+/// lowest (0.0 on the display) the receiver says "--", as it does in standby.
+fn web_volume(v: Option<&str>, on: bool) -> Option<f64> {
+    match v {
+        Some("--") => on.then_some(0.0),
+        Some(v) if !v.is_empty() => Some(js_num(v) + 80.0).filter(|n| n.is_finite()),
+        _ => None,
+    }
+}
+
 #[derive(Default, Clone)]
 struct AvState {
     power: Option<bool>,
@@ -239,6 +249,32 @@ struct Patch {
     mute: Option<bool>,
     surround: Option<String>,
     preset: Option<f64>,
+}
+
+/// A volume and/or mute being set, and the volume it was before.
+struct Sound {
+    mv: Option<f64>,
+    mute: Option<bool>,
+    was: Option<f64>,
+    vol_intent: u64,
+    mute_intent: u64,
+}
+
+impl Sound {
+    fn pending(&self) -> bool {
+        self.mv.is_some() || self.mute.is_some()
+    }
+}
+
+impl std::fmt::Display for Sound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mute = self.mute.map(|m| if m { "mute" } else { "unmute" });
+        match (self.mv, mute) {
+            (Some(v), Some(m)) => write!(f, "volume {v} and {m}"),
+            (Some(v), None) => write!(f, "volume {v}"),
+            (None, m) => f.write_str(m.unwrap_or("nothing")),
+        }
+    }
 }
 
 pub struct Denon {
@@ -267,6 +303,9 @@ pub struct Denon {
     linking: tokio::sync::Mutex<()>,
     link_gen: AtomicU64,
     intent: AtomicU64,
+    /// Bumped by every volume / mute command, so an older retry of it stops.
+    vol_intent: AtomicU64,
+    mute_intent: AtomicU64,
 }
 
 impl Denon {
@@ -336,6 +375,8 @@ impl Denon {
             linking: tokio::sync::Mutex::new(()),
             link_gen: AtomicU64::new(0),
             intent: AtomicU64::new(0),
+            vol_intent: AtomicU64::new(0),
+            mute_intent: AtomicU64::new(0),
         }
     }
 
@@ -744,15 +785,13 @@ impl Denon {
             return false;
         };
         let vol = xml_value(&x, "MasterVolume");
-        let db = match vol.as_deref() {
-            Some(v) if !v.is_empty() && v != "--" => js_num(v),
-            _ => f64::NAN,
-        };
+        let on = xml_value(&x, "Power").as_deref() == Some("ON");
+        let mv = web_volume(vol.as_deref(), on);
         let input = xml_value(&x, "InputFuncSelect").filter(|v| !v.is_empty());
         self.publish(Patch {
-            power: Some(xml_value(&x, "Power").as_deref() == Some("ON")),
+            power: Some(on),
             code: input.map(|n| code_for_name(&n)),
-            mv: db.is_finite().then_some(db + 80.0),
+            mv,
             mute: Some(xml_value(&x, "Mute").as_deref() == Some("on")),
             ..Default::default()
         });
@@ -812,33 +851,121 @@ impl Denon {
         if !self.until(|s| s.power == Some(true), 8000.0, 200.0).await {
             bail!("receiver did not turn on");
         }
+        // It comes back as it was left: at the turn-on volume, and never muted.
         let v = self.ctx.prop("Turn-On Volume").trim().to_string();
-        if !v.is_empty() && js_num(&v).is_finite() {
-            let want = js_num(&v).min(self.max_volume());
-            self.send(&format!("MV{}", format_mv(want))).await?;
-            if !self
-                .until(
-                    |s| s.mv.is_some_and(|mv| (mv - want).abs() < 0.6),
-                    3000.0,
-                    300.0,
-                )
-                .await
-            {
-                let reports = self
-                    .st()
-                    .mv
-                    .map(|m| js_string(Some(&hc_driver_sdk::protocol::num(m))))
-                    .unwrap_or_else(|| "nothing".into());
-                self.ctx.log(
-                    Level::Warn,
-                    format!(
-                        "turn-on volume {} didn't take (receiver reports {reports})",
-                        js_string(Some(&hc_driver_sdk::protocol::num(want)))
-                    ),
-                );
+        let mv =
+            (!v.is_empty() && js_num(&v).is_finite()).then(|| js_num(&v).min(self.max_volume()));
+        let mute = (self.st().mute == Some(true)).then_some(false);
+        self.set_sound(mv, mute, 3000.0).await
+    }
+
+    /// Set the volume and/or mute. Soon after waking the receiver may ignore
+    /// that (see DEAF_MS): if it hasn't taken within `wait_ms`, keep asking in
+    /// the background until it does, or until someone else changes the volume.
+    async fn set_sound(
+        &self,
+        mv: Option<f64>,
+        mute: Option<bool>,
+        wait_ms: f64,
+    ) -> anyhow::Result<()> {
+        let was = self.st().mv;
+        let bump = |want: bool, n: &AtomicU64| {
+            if want {
+                n.fetch_add(1, Ordering::SeqCst) + 1
+            } else {
+                0
+            }
+        };
+        let mut want = Sound {
+            mv,
+            mute,
+            was,
+            vol_intent: bump(mv.is_some(), &self.vol_intent),
+            mute_intent: bump(mute.is_some(), &self.mute_intent),
+        };
+        if !want.pending() {
+            return Ok(());
+        }
+        self.send_sound(&want).await?;
+        if !self.sock_up() {
+            self.poll_http().await;
+        }
+        let end = now_ms() + wait_ms;
+        while self.still_wanted(&mut want) && now_ms() < end {
+            sleep_ms(if self.sock_up() { 100.0 } else { 300.0 }).await;
+            if !self.sock_up() {
+                self.poll_http().await;
             }
         }
+        if !want.pending() || now_ms() >= self.deaf_until() {
+            return Ok(());
+        }
+        self.ctx.info(format!(
+            "{want}: not taken yet (the receiver woke {} s ago; it can ignore commands for a while), retrying",
+            self.woke_secs()
+        ));
+        let me = self.me();
+        self.ctx.spawn(async move {
+            let mut tries = 1;
+            while !me.stopped.load(Ordering::SeqCst)
+                && me.st().power == Some(true)
+                && now_ms() < me.deaf_until() + 5000.0
+            {
+                sleep_ms(1500.0).await;
+                // Ask first: someone may have picked up the remote meanwhile.
+                if !me.sock_up() {
+                    me.poll_http().await;
+                }
+                if !me.still_wanted(&mut want) {
+                    me.ctx.info(format!(
+                        "volume settled after {tries} tries (woke {} s ago)",
+                        me.woke_secs()
+                    ));
+                    return;
+                }
+                tries += 1;
+                let _ = me.send_sound(&want).await;
+                if !me.sock_up() {
+                    me.poll_http().await;
+                }
+            }
+            if me.still_wanted(&mut want) && me.st().power == Some(true) {
+                me.ctx.log(
+                    Level::Warn,
+                    format!("{want} didn't take after {tries} tries"),
+                );
+            }
+        });
         Ok(())
+    }
+
+    async fn send_sound(&self, want: &Sound) -> anyhow::Result<()> {
+        if let Some(mv) = want.mv {
+            self.send(&format!("MV{}", format_mv(mv))).await?;
+        }
+        if let Some(on) = want.mute {
+            self.send(if on { "MUON" } else { "MUOFF" }).await?;
+        }
+        Ok(())
+    }
+
+    /// Drop what has taken, was replaced by a newer command, or was overruled
+    /// at the receiver (its volume moved to something else); true if any is left.
+    fn still_wanted(&self, want: &mut Sound) -> bool {
+        let st = self.st();
+        if let Some(mv) = want.mv {
+            let taken = st.mv.is_some_and(|v| (v - mv).abs() < 0.6);
+            let moved = want.was.is_some() && st.mv != want.was;
+            if taken || moved || self.vol_intent.load(Ordering::SeqCst) != want.vol_intent {
+                want.mv = None;
+            }
+        }
+        if want.mute.is_some()
+            && (st.mute == want.mute || self.mute_intent.load(Ordering::SeqCst) != want.mute_intent)
+        {
+            want.mute = None;
+        }
+        want.pending()
     }
 
     async fn select_source(&self, code: &str) -> anyhow::Result<()> {
@@ -1026,24 +1153,9 @@ impl Driver for Denon {
             }
             "SET_VOLUME_LEVEL" => {
                 let mv = mv_from_level(num("LEVEL"), self.max_volume());
-                self.send(&format!("MV{}", format_mv(mv))).await?;
-                if !self.sock_up() {
-                    self.poll_http().await;
-                }
-                Ok(())
+                self.set_sound(Some(mv), None, 0.0).await
             }
-            "MUTE_ON" | "MUTE_OFF" => {
-                self.send(if command == "MUTE_ON" {
-                    "MUON"
-                } else {
-                    "MUOFF"
-                })
-                .await?;
-                if !self.sock_up() {
-                    self.poll_http().await;
-                }
-                Ok(())
-            }
+            "MUTE_ON" | "MUTE_OFF" => self.set_sound(None, Some(command == "MUTE_ON"), 0.0).await,
             "SET_SURROUND_MODE" => {
                 self.send(&format!("MS{}", js_string(p.get("MODE")).to_uppercase()))
                     .await
@@ -1099,5 +1211,177 @@ mod tests {
             Some("-55.0")
         );
         assert_eq!(xml_value("<Power><value>ON</value></Power>", "Mute"), None);
+        assert_eq!(web_volume(Some("-50.0"), true), Some(30.0));
+        assert_eq!(
+            web_volume(Some("--"), true),
+            Some(0.0),
+            "0.0 on the display"
+        );
+        assert_eq!(web_volume(Some("--"), false), None, "standby");
+        assert_eq!(web_volume(None, true), None);
+    }
+
+    /// A receiver on the web API: left at 0 and muted, and deaf for a while
+    /// from the moment it wakes (its volume and mute, not its input).
+    struct Fake {
+        on: bool,
+        mv: f64,
+        mute: bool,
+        woke: f64,
+        deaf_ms: f64,
+        got: Vec<String>,
+    }
+
+    async fn fake(deaf_ms: f64) -> (u16, Arc<Mutex<Fake>>) {
+        let f = Arc::new(Mutex::new(Fake {
+            on: false,
+            mv: 0.0,
+            mute: true,
+            woke: 0.0,
+            deaf_ms,
+            got: vec![],
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let st = f.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b).await {
+                        Ok(n) if n > 0 => req.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).to_string();
+                let path = req.split(' ').nth(1).unwrap_or("").to_string();
+                let body = {
+                    let mut s = st.lock().unwrap();
+                    if let Some((_, cmd)) = path.split_once('?') {
+                        s.got.push(cmd.to_string());
+                        let deaf = s.on && now_ms() - s.woke < s.deaf_ms;
+                        if !s.on && cmd == "ZMON" {
+                            s.on = true;
+                            s.woke = now_ms();
+                        } else if deaf {
+                        } else if let Some(v) = cmd.strip_prefix("MV") {
+                            s.mv = parse_mv(v);
+                        } else if let Some(v) = cmd.strip_prefix("MU") {
+                            s.mute = v == "ON";
+                        }
+                        String::new()
+                    } else {
+                        let on = |b| if b { "ON" } else { "OFF" };
+                        let vol = if s.on && s.mv > 0.0 {
+                            format!("{:.1}", s.mv - 80.0)
+                        } else {
+                            "--".into()
+                        };
+                        format!(
+                            "<item><Power><value>{}</value></Power><InputFuncSelect><value>Blu-ray</value></InputFuncSelect><MasterVolume><value>{vol}</value></MasterVolume><Mute><value>{}</value></Mute></item>",
+                            on(s.on),
+                            on(s.mute).to_lowercase()
+                        )
+                    }
+                };
+                let _ = c
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (port, f)
+    }
+
+    async fn driver(port: u16) -> Arc<Denon> {
+        use hc_driver_sdk::protocol::{DeviceConfig, ProxyBinding};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let properties = [
+            ("Host", "127.0.0.1".to_string()),
+            ("HTTP Port", port.to_string()),
+            ("Turn-On Volume", "30".into()),
+            ("Deaf After Wake (ms)", "9000".into()),
+            ("Poll Interval (ms)", "500".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let device = DeviceConfig {
+            device_id: 1,
+            name: "AVR".into(),
+            address: None,
+            properties,
+            proxies: vec![ProxyBinding {
+                proxy_id: 10,
+                kind: "receiver".into(),
+                binding_id: 5001,
+                name: "AVR".into(),
+            }],
+        };
+        let d = Arc::new(Denon::new(Ctx::new(1, tx, device, Default::default())));
+        d.clone().start().await.unwrap();
+        d
+    }
+
+    async fn wait(what: &str, ms: f64, ok: impl Fn() -> bool) {
+        let end = now_ms() + ms;
+        while !ok() {
+            assert!(now_ms() < end, "timed out waiting for {what}");
+            sleep_ms(50.0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_on_volume_and_unmute_are_retried_until_it_listens() {
+        let (port, f) = fake(5000.0).await;
+        let d = driver(port).await;
+        d.command(5001, "ON", &Json::new()).await.unwrap();
+        assert_eq!(d.st().mv, Some(0.0), "shows 0, not an old volume");
+        assert_eq!(f.lock().unwrap().mv, 0.0, "the first try was ignored");
+        wait("volume 30, unmuted", 9000.0, || {
+            let s = f.lock().unwrap();
+            s.mv == 30.0 && !s.mute
+        })
+        .await;
+        // Taken: it leaves the volume alone from then on.
+        f.lock().unwrap().mv = 12.0;
+        f.lock().unwrap().got.clear();
+        sleep_ms(3500.0).await;
+        assert_eq!(f.lock().unwrap().mv, 12.0);
+        assert!(f.lock().unwrap().got.is_empty());
+        d.stop().await;
+        d.ctx.abort_all();
+    }
+
+    #[tokio::test]
+    async fn a_volume_set_meanwhile_wins_over_the_turn_on_volume() {
+        // With the remote.
+        let (port, f) = fake(5000.0).await;
+        let d = driver(port).await;
+        d.command(5001, "ON", &Json::new()).await.unwrap();
+        f.lock().unwrap().mv = 10.0;
+        // In HomeControl: retried too, since the receiver ignores it as well.
+        let (port2, f2) = fake(5000.0).await;
+        let d2 = driver(port2).await;
+        d2.command(5001, "ON", &Json::new()).await.unwrap();
+        let level = json!({ "LEVEL": 20 });
+        d2.command(5001, "SET_VOLUME_LEVEL", level.as_object().unwrap())
+            .await
+            .unwrap();
+        wait("14 (20% of 70)", 9000.0, || f2.lock().unwrap().mv == 14.0).await;
+        sleep_ms(3500.0).await;
+        assert_eq!(f2.lock().unwrap().mv, 14.0);
+        assert_eq!(f.lock().unwrap().mv, 10.0, "the remote's volume stays");
+        assert!(!f.lock().unwrap().mute, "still unmuted");
+        for d in [d, d2] {
+            d.stop().await;
+            d.ctx.abort_all();
+        }
     }
 }

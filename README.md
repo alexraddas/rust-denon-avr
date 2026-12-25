@@ -14,6 +14,8 @@ Denon / Marantz AV receivers over telnet (TCP 23) and the web API
 
 telnet + web API, SSDP/MAC discovery, deaf-after-wake retries
 
+Turning it on sets `Turn-On Volume` (if any) and unmutes it. Volume and mute commands the receiver ignores while it wakes are retried in the background until they take, or until someone changes the volume at the receiver.
+
 ## Interface
 
 - Driver id: `denon-avr` (device: one instance per device, commands are addressed by binding id)

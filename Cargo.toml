@@ -1,6 +1,6 @@
 [package]
 name = "rust-denon-avr"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "HomeControl driver `denon-avr`: Denon / Marantz AV receivers: telnet control plus the web API, SSDP/MAC discovery."
