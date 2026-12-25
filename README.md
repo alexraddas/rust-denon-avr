@@ -14,7 +14,7 @@ Denon / Marantz AV receivers over telnet (TCP 23) and the web API
 
 telnet + web API, SSDP/MAC discovery, deaf-after-wake retries
 
-Turning it on sets `Turn-On Volume` (if any) and unmutes it. Volume and mute commands the receiver ignores while it wakes are retried in the background until they take, or until someone changes the volume at the receiver.
+Turning it on sets `Turn-On Volume` (if any) and unmutes it. Volume and mute commands the receiver ignores while it wakes are retried in the background until they take, or until someone changes the volume at the receiver. The first command waits 1 second after power on (as the protocol document asks), and for 15 seconds after waking a drop to 0 is treated as the receiver's own and put right.
 
 ## Interface
 

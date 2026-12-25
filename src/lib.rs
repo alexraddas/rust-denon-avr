@@ -175,6 +175,11 @@ pub fn mv_from_level(level: f64, max: f64) -> f64 {
 const SAFE_MAX: f64 = 70.0;
 /// How long the receiver may ignore commands after waking (see the TS driver).
 const DEAF_MS: f64 = 85_000.0;
+/// Denon's protocol: the next command goes out 1 second after a power on.
+const AFTER_WAKE_MS: f64 = 1000.0;
+/// For this long after waking, the receiver may drop its volume to 0 by itself,
+/// even after reporting the right one (seen on the SR7012, about 2 s in).
+const HOLD_MS: f64 = 15_000.0;
 
 fn now_ms() -> f64 {
     SystemTime::now()
@@ -256,6 +261,8 @@ struct Sound {
     mv: Option<f64>,
     mute: Option<bool>,
     was: Option<f64>,
+    /// Until then, a drop to 0 is the receiver's own doing: set it again.
+    hold_until: f64,
     vol_intent: u64,
     mute_intent: u64,
 }
@@ -856,7 +863,11 @@ impl Denon {
         let mv =
             (!v.is_empty() && js_num(&v).is_finite()).then(|| js_num(&v).min(self.max_volume()));
         let mute = (self.st().mute == Some(true)).then_some(false);
-        self.set_sound(mv, mute, 3000.0).await
+        if mv.is_some() || mute.is_some() {
+            let woke = *self.woke_at.lock().unwrap();
+            sleep_ms(woke + AFTER_WAKE_MS - now_ms()).await;
+        }
+        self.set_sound(mv, mute, 3000.0, HOLD_MS).await
     }
 
     /// Set the volume and/or mute. Soon after waking the receiver may ignore
@@ -867,6 +878,7 @@ impl Denon {
         mv: Option<f64>,
         mute: Option<bool>,
         wait_ms: f64,
+        hold_ms: f64,
     ) -> anyhow::Result<()> {
         let was = self.st().mv;
         let bump = |want: bool, n: &AtomicU64| {
@@ -880,6 +892,7 @@ impl Denon {
             mv,
             mute,
             was,
+            hold_until: now_ms() + hold_ms,
             vol_intent: bump(mv.is_some(), &self.vol_intent),
             mute_intent: bump(mute.is_some(), &self.mute_intent),
         };
@@ -891,25 +904,27 @@ impl Denon {
             self.poll_http().await;
         }
         let end = now_ms() + wait_ms;
-        while self.still_wanted(&mut want) && now_ms() < end {
+        while self.still_wanted(&mut want) && !self.in_place(&want) && now_ms() < end {
             sleep_ms(if self.sock_up() { 100.0 } else { 300.0 }).await;
             if !self.sock_up() {
                 self.poll_http().await;
             }
         }
-        if !want.pending() || now_ms() >= self.deaf_until() {
+        if !want.pending() || now_ms() >= self.deaf_until().max(want.hold_until) {
             return Ok(());
         }
-        self.ctx.info(format!(
+        if !self.in_place(&want) {
+            self.ctx.info(format!(
             "{want}: not taken yet (the receiver woke {} s ago; it can ignore commands for a while), retrying",
             self.woke_secs()
         ));
+        }
         let me = self.me();
         self.ctx.spawn(async move {
             let mut tries = 1;
             while !me.stopped.load(Ordering::SeqCst)
                 && me.st().power == Some(true)
-                && now_ms() < me.deaf_until() + 5000.0
+                && now_ms() < me.deaf_until().max(want.hold_until) + 5000.0
             {
                 sleep_ms(1500.0).await;
                 // Ask first: someone may have picked up the remote meanwhile.
@@ -922,6 +937,9 @@ impl Denon {
                         me.woke_secs()
                     ));
                     return;
+                }
+                if me.in_place(&want) {
+                    continue;
                 }
                 tries += 1;
                 let _ = me.send_sound(&want).await;
@@ -954,7 +972,12 @@ impl Denon {
     fn still_wanted(&self, want: &mut Sound) -> bool {
         let st = self.st();
         if let Some(mv) = want.mv {
-            let taken = st.mv.is_some_and(|v| (v - mv).abs() < 0.6);
+            let holding = now_ms() < want.hold_until;
+            let there = st.mv.is_some_and(|v| (v - mv).abs() < 0.6);
+            if there || (holding && st.mv == Some(0.0)) {
+                want.was = st.mv;
+            }
+            let taken = there && !holding;
             let moved = want.was.is_some() && st.mv != want.was;
             if taken || moved || self.vol_intent.load(Ordering::SeqCst) != want.vol_intent {
                 want.mv = None;
@@ -966,6 +989,14 @@ impl Denon {
             want.mute = None;
         }
         want.pending()
+    }
+
+    /// The receiver reports what's wanted right now.
+    fn in_place(&self, want: &Sound) -> bool {
+        let st = self.st();
+        want.mv
+            .is_none_or(|mv| st.mv.is_some_and(|v| (v - mv).abs() < 0.6))
+            && want.mute.is_none_or(|m| st.mute == Some(m))
     }
 
     async fn select_source(&self, code: &str) -> anyhow::Result<()> {
@@ -1153,9 +1184,12 @@ impl Driver for Denon {
             }
             "SET_VOLUME_LEVEL" => {
                 let mv = mv_from_level(num("LEVEL"), self.max_volume());
-                self.set_sound(Some(mv), None, 0.0).await
+                self.set_sound(Some(mv), None, 0.0, 0.0).await
             }
-            "MUTE_ON" | "MUTE_OFF" => self.set_sound(None, Some(command == "MUTE_ON"), 0.0).await,
+            "MUTE_ON" | "MUTE_OFF" => {
+                self.set_sound(None, Some(command == "MUTE_ON"), 0.0, 0.0)
+                    .await
+            }
             "SET_SURROUND_MODE" => {
                 self.send(&format!("MS{}", js_string(p.get("MODE")).to_uppercase()))
                     .await
@@ -1229,6 +1263,10 @@ mod tests {
         mute: bool,
         woke: f64,
         deaf_ms: f64,
+        /// Drops to 0 by itself this long after waking, once.
+        drop_ms: Option<f64>,
+        /// When the first command after waking came, in ms.
+        first: Option<f64>,
         got: Vec<String>,
     }
 
@@ -1239,6 +1277,8 @@ mod tests {
             mute: true,
             woke: 0.0,
             deaf_ms,
+            drop_ms: None,
+            first: None,
             got: vec![],
         }));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1258,6 +1298,14 @@ mod tests {
                 let path = req.split(' ').nth(1).unwrap_or("").to_string();
                 let body = {
                     let mut s = st.lock().unwrap();
+                    let up = now_ms() - s.woke;
+                    if s.on && s.drop_ms.is_some_and(|ms| up > ms) {
+                        s.mv = 0.0;
+                        s.drop_ms = None;
+                    }
+                    if s.on && path.contains('?') && s.first.is_none() {
+                        s.first = Some(up);
+                    }
                     if let Some((_, cmd)) = path.split_once('?') {
                         s.got.push(cmd.to_string());
                         let deaf = s.on && now_ms() - s.woke < s.deaf_ms;
@@ -1355,6 +1403,29 @@ mod tests {
         sleep_ms(3500.0).await;
         assert_eq!(f.lock().unwrap().mv, 12.0);
         assert!(f.lock().unwrap().got.is_empty());
+        d.stop().await;
+        d.ctx.abort_all();
+    }
+
+    #[tokio::test]
+    async fn a_drop_to_zero_right_after_waking_is_put_right() {
+        // As seen on the SR7012: left at 30, reports 30, then 0.0 two seconds in.
+        let (port, f) = fake(0.0).await;
+        {
+            let mut s = f.lock().unwrap();
+            (s.mv, s.mute, s.drop_ms) = (30.0, false, Some(1800.0));
+        }
+        let d = driver(port).await;
+        d.command(5001, "ON", &Json::new()).await.unwrap();
+        wait("the drop", 5000.0, || f.lock().unwrap().drop_ms.is_none()).await;
+        wait("30 again", 5000.0, || f.lock().unwrap().mv == 30.0).await;
+        let first = f.lock().unwrap().first.unwrap();
+        assert!(first >= 800.0, "first command {first} ms after waking");
+        // Someone turning it to anything else in that time is left alone.
+        sleep_ms(1000.0).await;
+        f.lock().unwrap().mv = 22.0;
+        sleep_ms(4000.0).await;
+        assert_eq!(f.lock().unwrap().mv, 22.0);
         d.stop().await;
         d.ctx.abort_all();
     }
